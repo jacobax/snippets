@@ -101,7 +101,7 @@ ss://YWVzLTEyOC1nY206NDk1YzcxOTUtODViOC00OThhLWJmMjAtMmVhOWNlOTE3NWI1@www.shopif
 ---
 ## 特别提醒
 **若 1101 请全删旧片段再部署，已有正常运行中的片段需谨慎，部署新片段会触发全部片段代码检测。**  
-**有问题请开 issue 或联系 [tg bot](https://t.me/meindmBot) 直奔主题，欢迎反馈，欢迎 PR。**
+**有问题请开 issue 或联系 [tg bot](https://t.me/meindmBot) 选C直奔主题，欢迎反馈，欢迎 PR。**
 
 ---
 ## 鸣谢
