@@ -1,0 +1,47 @@
+name: Deploy rust-worker
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: rust-worker-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-worker
+
+      - name: Install worker-build
+        run: cargo install worker-build --version "^0.9" --locked
+
+      - name: Build
+        working-directory: rust-worker
+        run: worker-build --release
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-worker-build
+          path: |
+            rust-worker/build/index.js
+            rust-worker/build/index_bg.wasm
+            rust-worker/build/package.json
+            rust-worker/build/worker/shim.mjs
+
+      - name: Deploy
+        working-directory: rust-worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

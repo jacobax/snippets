@@ -1,0 +1,41 @@
+[package]
+name = "cf-worker-proxy-rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9"
+worker-sys = "0.9"
+base64 = "0.22"
+futures-util = "0.3"
+futures-channel = "0.3"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+web-sys = { version = "0.3", features = [
+    "BinaryType",
+    "CloseEvent",
+    "Crypto",
+    "ErrorEvent",
+    "Event",
+    "EventTarget",
+    "MessageEvent",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Window",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+] }
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+serde_json = "1"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
