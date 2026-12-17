@@ -412,6 +412,10 @@ pub enum Io {
         input: QueueInput,
         sink: ChannelSink,
     },
+    JsXhttp {
+        input: QueueInput,
+        writable: JsValue,
+    },
 }
 
 impl Io {
@@ -425,6 +429,7 @@ impl Io {
         match self {
             Io::Ws { input, .. } => input.queue(),
             Io::Xhttp { input, .. } => input.clone(),
+            Io::JsXhttp { input, .. } => input.clone(),
         }
     }
 
@@ -439,18 +444,28 @@ impl Io {
         match self {
             Io::Ws { ws, out, .. } => out.send(ws, data).await,
             Io::Xhttp { sink, .. } => sink.send(data.to_vec()).await,
+            Io::JsXhttp { writable, .. } => crate::pump::xhttp_write(writable, data).await,
         }
     }
 
     pub fn finish(&mut self) {
-        if let Io::Xhttp { sink, .. } = self {
-            sink.finish();
+        match self {
+            Io::Xhttp { sink, .. } => sink.finish(),
+            Io::JsXhttp { writable, .. } => {
+                let w = writable.clone();
+                worker::wasm_bindgen_futures::spawn_local(async move {
+                    crate::pump::xhttp_close(&w).await;
+                });
+            }
+            _ => {}
         }
     }
 
-    pub fn fail(&mut self, _message: &str) {
-        if let Io::Xhttp { sink, .. } = self {
-            sink.fail();
+    pub fn fail(&mut self, message: &str) {
+        match self {
+            Io::Xhttp { sink, .. } => sink.fail(),
+            Io::JsXhttp { writable, .. } => crate::pump::xhttp_abort(writable, message),
+            _ => {}
         }
     }
 }

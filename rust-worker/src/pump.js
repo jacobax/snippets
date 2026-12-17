@@ -286,3 +286,105 @@ export function wsPump(ws, socket, initial, ss) {
     })();
   });
 }
+
+export function xhttpBridge() {
+  const o = { highWaterMark: 1048576 };
+  if (typeof IdentityTransformStream === 'function') {
+    const t = new IdentityTransformStream(o);
+    return [t.readable, t.writable];
+  }
+  const t = new TransformStream({}, o, o);
+  return [t.readable, t.writable];
+}
+
+export function xhttpReader(s) {
+  return s.getReader();
+}
+
+export function xhttpRead(r) {
+  return r.read(new Uint8Array(65536)).then(
+    (x) => (x.done ? null : x.value),
+    () => null
+  );
+}
+
+export function xhttpPump(r, w, sock, init, pre) {
+  return new Promise((res) => {
+    let done = false;
+    let rw = null;
+    const fin = () => {
+      if (done) return;
+      done = true;
+      try {
+        if (rw) rw.close().catch(() => {});
+      } catch {}
+      try {
+        sock.close().catch(() => {});
+      } catch {}
+      res();
+    };
+    rw = w.getWriter();
+    const sw = sock.writable.getWriter();
+    if (pre && pre.byteLength) rw.write(pre).catch(() => fin());
+    (async () => {
+      if (init && init.byteLength) await sw.write(init);
+      for (;;) {
+        const x = await r.read(new Uint8Array(65536));
+        const v = x.value;
+        if (v && v.byteLength) await sw.write(v);
+        if (x.done) break;
+      }
+      try {
+        await sw.close();
+      } catch {}
+    })().catch(() => fin());
+    (async () => {
+      let sr;
+      let byob = true;
+      try {
+        sr = sock.readable.getReader({ mode: 'byob' });
+      } catch {
+        sr = sock.readable.getReader();
+        byob = false;
+      }
+      let buf = new ArrayBuffer(65536);
+      for (;;) {
+        let x;
+        if (byob) {
+          x = await sr.read(new Uint8Array(buf));
+          if (x.value && x.value.byteLength) await rw.write(x.value);
+          if (x.done) break;
+          buf = x.value.buffer;
+        } else {
+          x = await sr.read();
+          if (x.value && x.value.byteLength) await rw.write(x.value);
+          if (x.done) break;
+        }
+      }
+      try {
+        await rw.close();
+      } catch {}
+      fin();
+    })().catch(() => fin());
+  });
+}
+
+export function xhttpWrite(w, d) {
+  const x = w.getWriter();
+  return x.write(d).finally(() => {
+    try {
+      x.releaseLock();
+    } catch {}
+  });
+}
+
+export function xhttpClose(w) {
+  const x = w.getWriter();
+  return x.close().catch(() => {});
+}
+
+export function xhttpAbort(w, reason) {
+  try {
+    w.getWriter().abort(reason).catch(() => {});
+  } catch {}
+}

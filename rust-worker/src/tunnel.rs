@@ -348,7 +348,7 @@ async fn connect_target(
     host: &str,
     port: u16,
     initial: &mut Vec<Vec<u8>>,
-    input: &QueueInput,
+    input: Option<&QueueInput>,
     is_ws: bool,
 ) -> Result<Upstream> {
     let global = route.global.as_deref() == Some("1");
@@ -365,6 +365,7 @@ async fn connect_target(
 
     if !global && ip_host {
         if is_ws {
+            let input = input.ok_or_else(|| Error::from("ws connect requires input"))?;
             if !has_payload {
                 if let Some(next) = input.peek() {
                     zs = protocol::sni_from_client_hello(&next);
@@ -400,20 +401,22 @@ async fn connect_target(
                 }
             }
             if direct.is_none() {
-                let recv_fut = input.recv();
-                pin_mut!(recv_fut);
-                let timer = Delay::from(Duration::from_millis(SNI_WAIT_MS));
-                pin_mut!(timer);
-                match select(recv_fut, timer).await {
-                    Either::Left((res, _)) => match res? {
-                        Some(chunk) => {
-                            initial.push(chunk);
-                            let all = flatten(initial);
-                            zs = protocol::sni_from_client_hello(&all);
-                        }
-                        None => {}
-                    },
-                    Either::Right((_, _)) => {}
+                if let Some(input) = input {
+                    let recv_fut = input.recv();
+                    pin_mut!(recv_fut);
+                    let timer = Delay::from(Duration::from_millis(SNI_WAIT_MS));
+                    pin_mut!(timer);
+                    match select(recv_fut, timer).await {
+                        Either::Left((res, _)) => match res? {
+                            Some(chunk) => {
+                                initial.push(chunk);
+                                let all = flatten(initial);
+                                zs = protocol::sni_from_client_hello(&all);
+                            }
+                            None => {}
+                        },
+                        Either::Right((_, _)) => {}
+                    }
                 }
             }
         }
@@ -749,7 +752,7 @@ pub async fn run_ws(
         &head.host,
         head.port,
         &mut head.initial,
-        &input,
+        Some(&input),
         true,
     )
     .await?;
@@ -796,54 +799,90 @@ pub async fn run_ws(
 }
 
 pub async fn handle_xhttp(req: &mut Request, route: Route, colo: String) -> Result<Response> {
-    // SS with method=none has no authentication of its own; require the UUID
-    // in the request path so only configured clients can use it.
     let ss_none_ok = req
         .url()
         .map(|u| u.path().contains(protocol::UUID_STR))
         .unwrap_or(false);
-    let body = match req.stream() {
-        Ok(body) => body,
-        Err(_) => return Ok(Response::empty()?.with_status(400)),
+    let body_stream = match req.inner().body() {
+        Some(b) => b,
+        None => return Ok(Response::empty()?.with_status(400)),
     };
-    let (xio, stream) = wio::xhttp_channel(body);
+    let bridge = pump::xhttp_bridge()?;
     let mut builder = ResponseBuilder::new().with_status(200);
     for (k, v) in XHTTP_HEADERS {
         builder = builder.with_header(k, v)?;
     }
-    let response = builder.from_stream(stream)?;
-    let input = xio.input;
-    let sink = xio.sink;
+    let response = builder.stream(bridge.readable);
+    let reader = pump::xhttp_reader(&body_stream);
+    let writable = bridge.writable;
     worker::wasm_bindgen_futures::spawn_local(async move {
-        let mut io = Io::Xhttp {
-            input: input.clone(),
-            sink,
-        };
-        let result = run_xhttp(&mut io, input.clone(), route, colo, ss_none_ok).await;
-        match result {
-            Ok(()) => {
-                input.end_with(Ok(()));
-            }
-            Err(error) => {
-                worker::console_error!("xhttp tunnel error: {error}");
-                io.fail("tunnel failed");
-                input.end_with(Ok(()));
-            }
+        if let Err(error) = run_xhttp_js(reader, writable.clone(), route, colo, ss_none_ok).await {
+            worker::console_error!("xhttp tunnel error: {error}");
+            pump::xhttp_abort(&writable, "tunnel failed");
         }
     });
     Ok(response)
 }
 
-async fn run_xhttp(
-    io: &mut Io,
-    input: QueueInput,
+fn classify_buf(buf: &[u8], allow_ss_none: bool) -> Result<Option<SessionHead>> {
+    match protocol::sniff(buf) {
+        Sniff::More => Ok(None),
+        Sniff::Vless(h) => Ok(Some(head_from_vless(h, buf))),
+        Sniff::Trojan(h) => Ok(Some(head_from_trojan(h, buf))),
+        Sniff::Other => {
+            if allow_ss_none {
+                match protocol::parse_socks5_addr(buf) {
+                    Ok(Some(header)) => {
+                        let payload = &buf[header.payload_offset.min(buf.len())..];
+                        return Ok(Some(SessionHead {
+                            kind: 4,
+                            host: header.host,
+                            port: header.port,
+                            udp_dns: false,
+                            response_prefix: Vec::new(),
+                            initial: if payload.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![payload.to_vec()]
+                            },
+                        }));
+                    }
+                    Ok(None) => {
+                        if buf.len() >= protocol::SNIFF_LIMIT {
+                            return Err(Error::from("ss none: incomplete header"));
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(Error::from("xhttp: unsupported protocol"))
+        }
+    }
+}
+
+async fn run_xhttp_js(
+    reader: worker::wasm_bindgen::JsValue,
+    writable: worker::wasm_bindgen::JsValue,
     route: Route,
     colo: String,
     ss_none_ok: bool,
 ) -> Result<()> {
-    let (mut head, _ss_dec) = classify(&input, Vec::new(), ss_none_ok).await?;
-    // SS with AEAD (kind 3) stays WS-only; plaintext SS none (kind 4) is
-    // accepted on xhttp only when the path carries the UUID.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut head = loop {
+        match pump::xhttp_read(&reader).await? {
+            Some(chunk) => {
+                buf.extend_from_slice(&chunk);
+                if let Some(head) = classify_buf(&buf, ss_none_ok)? {
+                    break head;
+                }
+                if buf.len() >= protocol::SNIFF_LIMIT {
+                    return Err(Error::from("xhttp: header too large"));
+                }
+            }
+            None => return Err(Error::from("client closed before protocol header")),
+        }
+    };
     if head.kind == 3 {
         return Err(Error::from("ss xhttp not supported"));
     }
@@ -851,26 +890,89 @@ async fn run_xhttp(
         if head.port != 53 {
             return Err(Error::from("udp dns requires port 53"));
         }
-        response_prefix_head(io, &head).await?;
-        return relay_dns_xhttp(io, &input, &head.initial).await;
+        return relay_dns_xhttp_js(&reader, &writable, &head.initial).await;
     }
-    response_prefix_head(io, &head).await?;
     let upstream = connect_target(
         &route,
         &colo,
         &head.host,
         head.port,
         &mut head.initial,
-        &input,
+        None,
         false,
     )
     .await?;
-    let outcome = pump(io, input, upstream, head.initial, None, None).await;
-    match outcome {
-        Outcome::UpstreamClosed | Outcome::ClientClosed => {
-            io.finish();
-            Ok(())
+    match upstream {
+        Upstream::Sock(sock) => {
+            let initial = flatten(&head.initial);
+            pump::xhttp_pump(&reader, &writable, &sock, &initial, &head.response_prefix).await
         }
-        Outcome::Failed(message) => Err(Error::from(message)),
+        other => {
+            let input = QueueInput::new();
+            let q = input.clone();
+            let r2 = reader.clone();
+            worker::wasm_bindgen_futures::spawn_local(async move {
+                loop {
+                    match pump::xhttp_read(&r2).await {
+                        Ok(Some(c)) => {
+                            if !q.push(c) {
+                                break;
+                            }
+                        }
+                        _ => {
+                            q.end_with(Ok(()));
+                            break;
+                        }
+                    }
+                }
+            });
+            let mut io = Io::JsXhttp {
+                input: input.clone(),
+                writable,
+            };
+            if !head.response_prefix.is_empty() {
+                io.send(&head.response_prefix).await?;
+            }
+            let outcome = pump(&mut io, input, other, head.initial, None, None).await;
+            match outcome {
+                Outcome::UpstreamClosed | Outcome::ClientClosed => {
+                    io.finish();
+                    Ok(())
+                }
+                Outcome::Failed(message) => Err(Error::from(message)),
+            }
+        }
+    }
+}
+
+async fn relay_dns_xhttp_js(
+    reader: &worker::wasm_bindgen::JsValue,
+    writable: &worker::wasm_bindgen::JsValue,
+    initial: &[Vec<u8>],
+) -> Result<()> {
+    let mut buf: Vec<u8> = flatten(initial);
+    for frame in take_frames(&mut buf) {
+        if let Some(answer) = dns_query_tcp(&frame).await {
+            pump::xhttp_write(writable, &answer).await?;
+        }
+    }
+    loop {
+        match pump::xhttp_read(reader).await? {
+            Some(chunk) => {
+                buf.extend_from_slice(&chunk);
+                for frame in take_frames(&mut buf) {
+                    if let Some(answer) = dns_query_tcp(&frame).await {
+                        pump::xhttp_write(writable, &answer).await?;
+                    }
+                }
+            }
+            None => {
+                if !buf.is_empty() {
+                    return Err(Error::from("xhttp udp dns: trailing bytes"));
+                }
+                pump::xhttp_close(writable).await;
+                return Ok(());
+            }
+        }
     }
 }

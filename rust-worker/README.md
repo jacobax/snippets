@@ -10,7 +10,7 @@ direct / socks5 / http(s) / https(ip) / sstp / turn(s) 落地，UDP:53 DNS、`!t
 | VLESS over WS（early data：`Sec-WebSocket-Protocol` / `Referer`，响应前缀 `[ver,0]`） | ✅ |
 | VLESS over xhttp（`POST` + `application/grpc*` / `application/octet-stream`，响应头 `Content-Type/grpc-status/X-Accel-Buffering/Cache-Control`，1 MiB `highWaterMark` 背压） | ✅ |
 | Trojan（SHA-224 hex 密码 56B + `\r\n` + cmd + atyp/addr/port + `\r\n`） | ✅ |
-| Shadowsocks（AES-128-GCM，MD5(UUID) 主密钥 + HKDF-SHA1 `ss-subkey`，LE nonce 计数器，分片 ≤16383，salt 交换） | ✅（WS + xhttp） |
+| Shadowsocks（AES-128-GCM，MD5(UUID) 主密钥 + HKDF-SHA1 `ss-subkey`，LE nonce 计数器，分片 ≤16383，salt 交换） | ✅（WS；xhttp 仅 `none` 明文，见下） |
 | UDP:53 DNS（VLESS `cmd=2`，保留 2 字节长度前缀语义）：走 DoH POST（`cloudflare-dns.com/dns-query`，`application/dns-message`） | ✅（WS + xhttp） |
 | 路径路由 `/{任意}=proxy`、`?auto=`、`?global=`（header / query / `%3Fglobal=`）、`?ed=` | ✅ |
 | 代理类型：`host:port`、`socks5://`、`http://`、`https://domain`（运行时 `secureTransport`）、`https://ip` / `!ip`（内置 TLS 客户端） | ✅ |
@@ -24,7 +24,7 @@ direct / socks5 / http(s) / https(ip) / sstp / turn(s) 落地，UDP:53 DNS、`!t
 
 ### 与 `worker.js` 的差异
 
-1. **SS over xhttp**：`worker.js` 在 xhttp 下会拒绝 SS（嗅探直接报错），本实现统一引擎支持 SS + xhttp。
+1. **SS over xhttp**：`worker.js` 的 xhttp 只解析 VLESS/Trojan（SS 仅 WS）。本实现 xhttp 额外支持 **SS `none`（明文 SOCKS5 头）**：请求体以 ATYP（1/3/4）开头且 **path 含 UUID** 时启用（无 UUID 的 SS 请求被拒绝，避免开放代理）；SS AEAD（AES-128-GCM）仍只走 WS。
 2. **WebSocket 回显 `Sec-WebSocket-Protocol`**：兼容浏览器 xray 客户端（JS 版只在响应头里清空 extensions）。
 3. **xhttp 半关闭**：请求体结束时只 `shutdown` 上行（发 FIN），响应流继续下行，符合 TCP 语义。
 4. **UDP:53 DNS 走 DoH**：`worker.js` 用 raw TCP `1.1.1.1:53`，在真实 CF Workers 上出向 53 被禁，DoH POST 为等价可用路径。
@@ -43,7 +43,7 @@ direct / socks5 / http(s) / https(ip) / sstp / turn(s) 落地，UDP:53 DNS、`!t
 - `src/turn.rs`：STUN 构造/解析、Allocate 鉴权、CreatePermission/ChannelBind、type-11、双连接数据泵
 - `src/sstp.rs`：SSTP 会话（SSTP_DUPLEX_POST、LCP/PAP/IPCP）、IPv4/TCP 帧编解码与校验和
 - `src/tunnel.rs`：协议分类、`!txt`/`dft`/SNI/AI、`connect_target`、上下行泵、UDP:53 DNS、WS/xhttp 入口
-- `src/pump.js` + `src/pump.rs`：WS 数据泵（JS 直通，`worker.js` 的 `gt()`/`bt()`/`dt()` 移植；`run_ws` 在裸 socket 时调用，每个连接只过一次 wasm↔JS 边界）
+- `src/pump.js` + `src/pump.rs`：数据泵 JS 直通（`worker.js` 的 `gt()`/`bt()`/`dt()`/`vt()` 移植）：WS（裸 socket，VLESS/Trojan/SS）与 xhttp（裸 socket，VLESS/Trojan/SS none）在分类/连接后把 socket + 流 + 状态交给 JS，热路径不再跨 wasm↔JS 边界；xhttp 的内置 TLS/TURN/SSTP 落地保留 Rust 泵（`Io::JsXhttp` 写 JS 响应流）
 
 ## 部署
 
