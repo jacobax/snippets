@@ -104,6 +104,7 @@ fn flatten(initial: &[Vec<u8>]) -> Vec<u8> {
 async fn classify(
     input: &QueueInput,
     early: Vec<u8>,
+    allow_ss_none: bool,
 ) -> Result<(SessionHead, Option<SsCipher>)> {
     let mut buf = early;
     let mut ss: Option<(SsCipher, Vec<Vec<u8>>)> = None;
@@ -122,13 +123,46 @@ async fn classify(
                     return Ok((head, None));
                 }
                 Sniff::Other => {
-                    let mut cipher = SsCipher::new();
-                    let chunks = cipher
-                        .decrypt(&buf)
-                        .await
-                        .map_err(|_| Error::from("ss decrypt failed"))?;
-                    buf.clear();
-                    ss = Some((cipher, chunks));
+                    let mut wait_more = false;
+                    if allow_ss_none {
+                        match protocol::parse_socks5_addr(&buf) {
+                            Ok(Some(header)) => {
+                                // Shadowsocks with method=none: plaintext
+                                // [ATYP][addr][port][data], no encryption.
+                                let payload = &buf[header.payload_offset.min(buf.len())..];
+                                let head = SessionHead {
+                                    kind: 4,
+                                    host: header.host,
+                                    port: header.port,
+                                    udp_dns: false,
+                                    response_prefix: Vec::new(),
+                                    initial: if payload.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![payload.to_vec()]
+                                    },
+                                };
+                                return Ok((head, None));
+                            }
+                            Ok(None) => {
+                                // Incomplete SOCKS5 address: wait for more bytes.
+                                if buf.len() >= protocol::SNIFF_LIMIT {
+                                    return Err(Error::from("ss none: incomplete header"));
+                                }
+                                wait_more = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if !wait_more {
+                        let mut cipher = SsCipher::new();
+                        let chunks = cipher
+                            .decrypt(&buf)
+                            .await
+                            .map_err(|_| Error::from("ss decrypt failed"))?;
+                        buf.clear();
+                        ss = Some((cipher, chunks));
+                    }
                 }
             }
         }
@@ -701,7 +735,7 @@ pub async fn run_ws(
 ) -> Result<()> {
     let mut io = Io::ws(ws.clone())?;
     let input = io.input();
-    let (mut head, ss_dec) = classify(&input, early.unwrap_or_default()).await?;
+    let (mut head, ss_dec) = classify(&input, early.unwrap_or_default(), false).await?;
     response_prefix_head(&mut io, &head).await?;
     if head.udp_dns {
         if head.port != 53 {
@@ -762,6 +796,12 @@ pub async fn run_ws(
 }
 
 pub async fn handle_xhttp(req: &mut Request, route: Route, colo: String) -> Result<Response> {
+    // SS with method=none has no authentication of its own; require the UUID
+    // in the request path so only configured clients can use it.
+    let ss_none_ok = req
+        .url()
+        .map(|u| u.path().contains(protocol::UUID_STR))
+        .unwrap_or(false);
     let body = match req.stream() {
         Ok(body) => body,
         Err(_) => return Ok(Response::empty()?.with_status(400)),
@@ -779,7 +819,7 @@ pub async fn handle_xhttp(req: &mut Request, route: Route, colo: String) -> Resu
             input: input.clone(),
             sink,
         };
-        let result = run_xhttp(&mut io, input.clone(), route, colo).await;
+        let result = run_xhttp(&mut io, input.clone(), route, colo, ss_none_ok).await;
         match result {
             Ok(()) => {
                 input.end_with(Ok(()));
@@ -799,9 +839,11 @@ async fn run_xhttp(
     input: QueueInput,
     route: Route,
     colo: String,
+    ss_none_ok: bool,
 ) -> Result<()> {
-    let (mut head, _ss_dec) = classify(&input, Vec::new()).await?;
-    // worker.js only handles VLESS/Trojan on xhttp; SS stays WS-only.
+    let (mut head, _ss_dec) = classify(&input, Vec::new(), ss_none_ok).await?;
+    // SS with AEAD (kind 3) stays WS-only; plaintext SS none (kind 4) is
+    // accepted on xhttp only when the path carries the UUID.
     if head.kind == 3 {
         return Err(Error::from("ss xhttp not supported"));
     }
