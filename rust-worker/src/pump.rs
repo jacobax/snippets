@@ -7,8 +7,6 @@ use worker::wasm_bindgen::JsCast;
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::{Error, Result, WebSocket};
 
-use crate::fastio::FastSocket;
-
 #[wasm_bindgen(module = "/src/pump.js")]
 extern "C" {
     fn wsPump(ws: &JsValue, socket: &JsValue, initial: &Uint8Array, ss: &JsValue) -> Promise;
@@ -27,17 +25,16 @@ extern "C" {
     fn xhttpAbort(writable: &JsValue, reason: &JsValue);
 }
 
-pub async fn run(
-    ws: &WebSocket,
-    sock: &FastSocket,
-    initial: &[u8],
-    ss: Option<JsValue>,
-) -> Result<()> {
+#[wasm_bindgen(module = "/src/tls.js")]
+extern "C" {
+    fn tlsProxy(socket: &JsValue, host: &str, req: &Uint8Array) -> Promise;
+}
+
+pub async fn run(ws: &WebSocket, sock: &JsValue, initial: &[u8], ss: Option<JsValue>) -> Result<()> {
     let ws_js: &JsValue = ws.as_ref().unchecked_ref();
-    let sock_js: &JsValue = sock.raw().as_ref();
     let init = Uint8Array::from(initial);
     let ss_val = ss.unwrap_or(JsValue::NULL);
-    let promise = wsPump(ws_js, sock_js, &init, &ss_val);
+    let promise = wsPump(ws_js, sock, &init, &ss_val);
     JsFuture::from(promise)
         .await
         .map_err(|e| Error::from(format!("ws pump failed: {e:?}")))?;
@@ -81,18 +78,25 @@ pub async fn xhttp_read(reader: &JsValue) -> Result<Option<Vec<u8>>> {
 pub async fn xhttp_pump(
     reader: &JsValue,
     writable: &JsValue,
-    sock: &FastSocket,
+    sock: &JsValue,
     initial: &[u8],
     prefix: &[u8],
 ) -> Result<()> {
-    let sock_js: &JsValue = sock.raw().as_ref();
     let init = Uint8Array::from(initial);
     let pref = Uint8Array::from(prefix);
-    let promise = xhttpPump(reader, writable, sock_js, &init, &pref);
+    let promise = xhttpPump(reader, writable, sock, &init, &pref);
     JsFuture::from(promise)
         .await
         .map_err(|e| Error::from(format!("xhttp pump failed: {e:?}")))?;
     Ok(())
+}
+
+pub async fn tls_proxy(sock: &JsValue, host: &str, req: &[u8]) -> Result<JsValue> {
+    let arr = Uint8Array::from(req);
+    let promise = tlsProxy(sock, host, &arr);
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| Error::from(format!("tls proxy failed: {e:?}")))
 }
 
 pub async fn xhttp_write(writable: &JsValue, data: &[u8]) -> Result<()> {

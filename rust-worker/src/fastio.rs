@@ -78,6 +78,12 @@ impl FastSocket {
         &self.inner
     }
 
+    /// Clone of the underlying socket as a JS value (for the JS pumps).
+    pub fn raw_js(&self) -> JsValue {
+        let value: &JsValue = self.inner.as_ref();
+        value.clone()
+    }
+
     pub fn new(inner: worker_sys::Socket) -> Self {
         let read_slot = Rc::new(ReadSlot {
             result: RefCell::new(None),

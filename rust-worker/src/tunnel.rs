@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::future::{select, Either};
 use futures_util::pin_mut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use worker::{Delay, Error, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBuilder, Result, WebSocket, js_sys::Uint8Array};
+use worker::{Delay, Error, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBuilder, Result, WebSocket, js_sys::Uint8Array, wasm_bindgen::JsValue};
 
 use crate::connect::{self, Upstream};
 use crate::dns;
@@ -756,10 +756,15 @@ pub async fn run_ws(
         true,
     )
     .await?;
-    let outcome = match (ss_dec, upstream) {
-        // Plain WS tunnel over a raw socket: hand it to the JS pump (pump.js) so
-        // the data path never crosses wasm<->JS per chunk.
-        (None, Upstream::Sock(sock)) => {
+    // Sockets and JS TLS streams are pumped entirely in JS (pump.js); pipes
+    // (TURN / SSTP / runtime TLS) stay on the Rust pump.
+    let js_up: Option<JsValue> = match &upstream {
+        Upstream::Sock(s) => Some(s.raw_js()),
+        Upstream::Js(v) => Some(v.clone()),
+        Upstream::Pipe(_) => None,
+    };
+    let outcome = match (ss_dec, js_up) {
+        (None, Some(sock)) => {
             let mut initial = head.initial;
             while let Some(chunk) = input.try_recv() {
                 initial.push(chunk);
@@ -769,8 +774,7 @@ pub async fn run_ws(
             pump::run(&ws, &sock, &initial, None).await?;
             return Ok(());
         }
-        // SS over a raw socket: hand the decrypt state to the same JS pump.
-        (Some(mut cipher), Upstream::Sock(sock)) if cipher.has_state() => {
+        (Some(mut cipher), Some(sock)) if cipher.has_state() => {
             while let Some(chunk) = input.try_recv() {
                 cipher.push_raw(&chunk);
             }
@@ -780,7 +784,7 @@ pub async fn run_ws(
             pump::run(&ws, &sock, &initial, state).await?;
             return Ok(());
         }
-        (ss_dec, upstream) => {
+        (ss_dec, None) => {
             let ss_enc = if head.kind == 3 {
                 Some(SsCipher::new())
             } else {
@@ -788,6 +792,7 @@ pub async fn run_ws(
             };
             pump(&mut io, input, upstream, head.initial, ss_dec, ss_enc).await
         }
+        _ => return Err(Error::from("ss state unavailable")),
     };
     match outcome {
         Outcome::Failed(message) => {
@@ -905,7 +910,12 @@ async fn run_xhttp_js(
     match upstream {
         Upstream::Sock(sock) => {
             let initial = flatten(&head.initial);
-            pump::xhttp_pump(&reader, &writable, &sock, &initial, &head.response_prefix).await
+            let sock_js: JsValue = sock.raw_js();
+            pump::xhttp_pump(&reader, &writable, &sock_js, &initial, &head.response_prefix).await
+        }
+        Upstream::Js(sock_js) => {
+            let initial = flatten(&head.initial);
+            pump::xhttp_pump(&reader, &writable, &sock_js, &initial, &head.response_prefix).await
         }
         other => {
             let input = QueueInput::new();

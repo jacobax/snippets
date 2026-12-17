@@ -6,12 +6,16 @@ use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use worker::wasm_bindgen_futures::spawn_local;
 
+use worker::wasm_bindgen::JsValue;
+
 use crate::fastio::{self, FastSocket};
 use crate::protocol::{is_ipv4, socket_host};
-use crate::tls::{handshake, io_err, TlsReader, TlsWriter};
+use crate::pump;
+use crate::tls::io_err;
 
 pub enum Upstream {
     Sock(FastSocket),
+    Js(JsValue),
     Pipe(DuplexStream),
 }
 
@@ -24,6 +28,7 @@ impl AsyncRead for Upstream {
         match &mut *self {
             Upstream::Sock(s) => Pin::new(s).poll_read(cx, buf),
             Upstream::Pipe(p) => Pin::new(p).poll_read(cx, buf),
+            Upstream::Js(_) => Poll::Ready(Err(io_err("js upstream is not readable in rust"))),
         }
     }
 }
@@ -37,6 +42,7 @@ impl AsyncWrite for Upstream {
         match &mut *self {
             Upstream::Sock(s) => Pin::new(s).poll_write(cx, buf),
             Upstream::Pipe(p) => Pin::new(p).poll_write(cx, buf),
+            Upstream::Js(_) => Poll::Ready(Err(io_err("js upstream is not writable in rust"))),
         }
     }
 
@@ -44,6 +50,7 @@ impl AsyncWrite for Upstream {
         match &mut *self {
             Upstream::Sock(s) => Pin::new(s).poll_flush(cx),
             Upstream::Pipe(p) => Pin::new(p).poll_flush(cx),
+            Upstream::Js(_) => Poll::Ready(Err(io_err("js upstream is not writable in rust"))),
         }
     }
 
@@ -51,6 +58,7 @@ impl AsyncWrite for Upstream {
         match &mut *self {
             Upstream::Sock(s) => Pin::new(s).poll_shutdown(cx),
             Upstream::Pipe(p) => Pin::new(p).poll_shutdown(cx),
+            Upstream::Js(_) => Poll::Ready(Err(io_err("js upstream is not writable in rust"))),
         }
     }
 }
@@ -63,6 +71,7 @@ pub async fn close_upstream(upstream: Upstream) {
         Upstream::Pipe(p) => {
             drop(p);
         }
+        Upstream::Js(_) => {}
     }
 }
 
@@ -89,26 +98,6 @@ async fn read_connect_response_plain(sock: &mut FastSocket) -> io::Result<(Vec<u
             return Err(io_err("proxy response header too large"));
         }
         let n = sock.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(io_err("proxy closed before response"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-}
-
-async fn read_connect_response_tls<R: AsyncRead + Unpin>(
-    reader: &mut TlsReader<R>,
-) -> io::Result<(Vec<u8>, bool)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 1024];
-    loop {
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            return Ok((buf[pos + 4..].to_vec(), http_status_ok(&buf)));
-        }
-        if buf.len() > 8192 {
-            return Err(io_err("proxy response header too large"));
-        }
-        let n = reader.read_plain(&mut tmp).await?;
         if n == 0 {
             return Err(io_err("proxy closed before response"));
         }
@@ -159,51 +148,6 @@ fn pipe_plain(sock: FastSocket, leftover: Vec<u8>) -> Upstream {
             futures_util::future::join(to_client, from_client).await;
         }
         let mut sock = sr.unsplit(sw);
-        let _ = sock.close().await;
-    });
-    Upstream::Pipe(client)
-}
-
-fn tls_pipe(
-    mut reader: TlsReader<tokio::io::ReadHalf<FastSocket>>,
-    mut writer: TlsWriter<tokio::io::WriteHalf<FastSocket>>,
-    leftover: Vec<u8>,
-) -> Upstream {
-    reader.prepend(&leftover);
-    let (client, pump) = tokio::io::duplex(128 * 1024);
-    spawn_local(async move {
-        {
-            let (mut pr, mut pw) = tokio::io::split(pump);
-            let to_client = async {
-                let mut buf = vec![0u8; 32768];
-                loop {
-                    let n = match reader.read_plain(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    if pw.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = pw.shutdown().await;
-            };
-            let from_client = async {
-                let mut buf = vec![0u8; 32768];
-                loop {
-                    let n = match pr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    if writer.write_plain(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = writer.shutdown().await;
-            };
-            futures_util::pin_mut!(to_client, from_client);
-            futures_util::future::join(to_client, from_client).await;
-        }
-        let mut sock = reader.into_inner().unsplit(writer.into_inner());
         let _ = sock.close().await;
     });
     Upstream::Pipe(client)
@@ -361,38 +305,13 @@ pub async fn connect_http_proxy(
             }
         }
     } else if tls {
-        // Built-in TLS 1.3 client, like worker.js for `https://ip` / `!ip`.
-        let mut sock = connect_tcp(host, port, false).await?;
-        let handshake_result = handshake(&mut sock, host).await;
-        let keys = match handshake_result {
-            Ok(k) => k,
-            Err(e) => {
-                let _ = sock.close().await;
-                return Err(e);
-            }
-        };
-        let (r, w) = tokio::io::split(sock);
-        let mut reader = TlsReader::new(r, keys.read);
-        let mut writer = TlsWriter::new(w, keys.write);
-        if let Err(e) = writer.write_plain(req.as_bytes()).await {
-            let mut s = reader.into_inner().unsplit(writer.into_inner());
-            let _ = s.close().await;
-            return Err(e);
-        }
-        match read_connect_response_tls(&mut reader).await {
-            Ok((leftover, ok)) => {
-                if !ok {
-                    let mut s = reader.into_inner().unsplit(writer.into_inner());
-                    let _ = s.close().await;
-                    return Err(io_err("proxy connect rejected"));
-                }
-                Ok(tls_pipe(reader, writer, leftover))
-            }
-            Err(e) => {
-                let mut s = reader.into_inner().unsplit(writer.into_inner());
-                let _ = s.close().await;
-                Err(e)
-            }
+        // `https://ip` / `!ip`: the TLS client runs in JS (pump.js tlsProxy)
+        // on a plain socket, so the data path stays in JS like worker.js.
+        let sock = connect_tcp(host, port, false).await?;
+        let sock_js: JsValue = sock.raw_js();
+        match pump::tls_proxy(&sock_js, host, req.as_bytes()).await {
+            Ok(stream) => Ok(Upstream::Js(stream)),
+            Err(e) => Err(io_err(&format!("tls proxy failed: {e}"))),
         }
     } else {
         let mut sock = connect_tcp(host, port, false).await?;
