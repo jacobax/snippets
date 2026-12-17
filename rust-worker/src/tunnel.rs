@@ -501,17 +501,13 @@ async fn download_loop(
                     }
                     filled += m;
                 }
-                Either::Right((_, read_fut)) => {
-                    // Timer fired: flush what we have, then take the in-flight
-                    // read (its bytes land at `offset`) and end this batch.
+                Either::Right((_, _)) => {
+                    // Timer fired: flush what we have. The in-flight read is
+                    // cancel-safe (no bytes consumed), so retry it next batch.
                     if offset > 0 {
                         send_chunk(io, ss.as_mut(), &head[..offset]).await?;
                     }
-                    match read_fut.await {
-                        Ok(0) => eof = true,
-                        Ok(m) => filled = offset + m,
-                        Err(e) => return Err(Error::from(e)),
-                    }
+                    filled = 0;
                     break;
                 }
             }
@@ -804,7 +800,11 @@ async fn run_xhttp(
     route: Route,
     colo: String,
 ) -> Result<()> {
-    let (mut head, ss_dec) = classify(&input, Vec::new()).await?;
+    let (mut head, _ss_dec) = classify(&input, Vec::new()).await?;
+    // worker.js only handles VLESS/Trojan on xhttp; SS stays WS-only.
+    if head.kind == 3 {
+        return Err(Error::from("ss xhttp not supported"));
+    }
     if head.udp_dns {
         if head.port != 53 {
             return Err(Error::from("udp dns requires port 53"));
@@ -823,12 +823,7 @@ async fn run_xhttp(
         false,
     )
     .await?;
-    let ss_enc = if head.kind == 3 {
-        Some(SsCipher::new())
-    } else {
-        None
-    };
-    let outcome = pump(io, input, upstream, head.initial, ss_dec, ss_enc).await;
+    let outcome = pump(io, input, upstream, head.initial, None, None).await;
     match outcome {
         Outcome::UpstreamClosed | Outcome::ClientClosed => {
             io.finish();
